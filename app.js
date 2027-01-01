@@ -1,4 +1,4 @@
-// ============ GAME CONFIG ============
+// ============ CONFIG ============
 
 const RANKS = [
   { level: 1, title: "Apprentice Scribe" },
@@ -11,10 +11,13 @@ const RANKS = [
 ];
 
 const DEFAULT_HABITS = [
-  { id: "h1", icon: "✍️", name: "Write 500 words", xp: 50, type: "daily" },
-  { id: "h2", icon: "📖", name: "Read for 20 min", xp: 25, type: "daily" },
-  { id: "h3", icon: "🧠", name: "Outline a scene", xp: 40, type: "daily" },
-  { id: "h4", icon: "📝", name: "Edit 1 page", xp: 35, type: "daily" },
+  { id: "h1", icon: "✍️", name: "Write 500 words", xp: 50, cadence: "daily" },
+  { id: "h2", icon: "📖", name: "Read for 20 min", xp: 25, cadence: "daily" },
+  { id: "h3", icon: "🧠", name: "Outline a scene", xp: 40, cadence: "daily" },
+  { id: "h4", icon: "📝", name: "Edit 1 page", xp: 35, cadence: "daily" },
+  { id: "h5", icon: "🔥", name: "Deep writing session", xp: 100, cadence: "weekly", perWeek: 3 },
+  { id: "h6", icon: "🌱", name: "Review story notes", xp: 30, cadence: "interval", everyDays: 3 },
+  { id: "h7", icon: "🏁", name: "Finish first draft of chapter 1", xp: 250, cadence: "once" },
 ];
 
 const GEAR = [
@@ -36,6 +39,12 @@ const BOSSES = [
   { id: "b5", name: "The Midnight Editor", icon: "🌙", hp: 4000, desc: "Perfectionism incarnate. Defeat him by finishing.", reward: "Crown of the Bestseller" },
 ];
 
+const LOOT_TABLE = [
+  { id: "ink", name: "Ink Potion", icon: "🧪", effect: "xp25", desc: "+25 instant XP" },
+  { id: "muse", name: "Muse Spark", icon: "✨", effect: "doubleNext", desc: "Double next habit XP" },
+  { id: "coffee", name: "Writer's Coffee", icon: "☕", effect: "xp15", desc: "+15 instant XP" },
+];
+
 const XP_PER_LEVEL = (level) => Math.floor(100 * Math.pow(1.25, level - 1));
 
 // ============ STATE ============
@@ -52,11 +61,13 @@ function defaultState() {
       bossIndex: 0,
       bossHp: BOSSES[0].hp,
       equipped: {},
+      doubleNext: false,
     },
     habits: DEFAULT_HABITS.map(h => ({ ...h })),
-    completedToday: {},
+    completions: {},   // habitId -> array of ISO date strings (YYYY-MM-DD)
     logs: [],
     defeatedBosses: [],
+    inventory: [],     // array of loot ids
   };
 }
 
@@ -64,25 +75,67 @@ let state = loadState();
 
 function loadState() {
   try {
-    const raw = localStorage.getItem("authors_quest_state");
+    const raw = localStorage.getItem("authors_quest_v2");
     if (raw) {
       const parsed = JSON.parse(raw);
-      // migrate: ensure fields exist
       const d = defaultState();
-      return { ...d, ...parsed, hero: { ...d.hero, ...parsed.hero } };
+      const merged = { ...d, ...parsed, hero: { ...d.hero, ...parsed.hero } };
+      // migrate old completedToday if present
+      if (parsed.completedToday) {
+        merged.completions = merged.completions || {};
+        for (const [date, ids] of Object.entries(parsed.completedToday)) {
+          for (const id of ids) {
+            if (!merged.completions[id]) merged.completions[id] = [];
+            if (!merged.completions[id].includes(date)) merged.completions[id].push(date);
+          }
+        }
+      }
+      return merged;
     }
-  } catch (e) { console.error("Load failed", e); }
+    // fall back to v1
+    const v1 = localStorage.getItem("authors_quest_state");
+    if (v1) {
+      const parsed = JSON.parse(v1);
+      const d = defaultState();
+      const merged = { ...d, ...parsed, hero: { ...d.hero, ...parsed.hero } };
+      if (parsed.completedToday) {
+        merged.completions = {};
+        for (const [date, ids] of Object.entries(parsed.completedToday)) {
+          for (const id of ids) {
+            if (!merged.completions[id]) merged.completions[id] = [];
+            merged.completions[id].push(date);
+          }
+        }
+      }
+      return merged;
+    }
+  } catch (e) { console.warn("Load failed", e); }
   return defaultState();
 }
 
 function saveState() {
-  localStorage.setItem("authors_quest_state", JSON.stringify(state));
+  try {
+    localStorage.setItem("authors_quest_v2", JSON.stringify(state));
+  } catch (e) { console.warn("Save failed", e); }
 }
 
 // ============ HELPERS ============
 
-function todayStr() {
-  return new Date().toISOString().slice(0, 10);
+function todayStr() { return new Date().toISOString().slice(0, 10); }
+
+function daysBetween(a, b) {
+  const da = new Date(a + "T00:00:00");
+  const db = new Date(b + "T00:00:00");
+  return Math.round((db - da) / 86400000);
+}
+
+function startOfWeek() {
+  const d = new Date();
+  const day = d.getDay(); // 0 Sun
+  const diff = (day === 0 ? -6 : 1 - day); // Monday start
+  d.setDate(d.getDate() + diff);
+  d.setHours(0,0,0,0);
+  return d.toISOString().slice(0, 10);
 }
 
 function getRank(level) {
@@ -91,63 +144,162 @@ function getRank(level) {
   return title;
 }
 
-function xpForNextLevel(level) {
-  return XP_PER_LEVEL(level);
+function xpForNextLevel(level) { return XP_PER_LEVEL(level); }
+
+function currentBoss() { return BOSSES[state.hero.bossIndex] || null; }
+
+function isHabitDone(h) {
+  const dates = state.completions[h.id] || [];
+  const today = todayStr();
+  if (h.cadence === "daily") return dates.includes(today);
+  if (h.cadence === "weekly") {
+    const sow = startOfWeek();
+    const doneThisWeek = dates.filter(d => d >= sow).length;
+    return doneThisWeek >= (h.perWeek || 1);
+  }
+  if (h.cadence === "interval") {
+    if (!dates.length) return false;
+    const last = dates.slice().sort().pop();
+    const elapsed = daysBetween(last, today);
+    return elapsed < (h.everyDays || 3);
+  }
+  if (h.cadence === "once") return dates.length > 0;
+  return false;
 }
 
-function ownedGear() {
-  return GEAR.filter(g => state.hero.level >= g.reqLevel);
+function habitMeta(h) {
+  const dates = state.completions[h.id] || [];
+  const today = todayStr();
+  if (h.cadence === "daily") {
+    return `${h.xp} XP · daily`;
+  }
+  if (h.cadence === "weekly") {
+    const sow = startOfWeek();
+    const done = dates.filter(d => d >= sow).length;
+    return `${h.xp} XP · ${done}/${h.perWeek || 1} this week`;
+  }
+  if (h.cadence === "interval") {
+    const every = h.everyDays || 3;
+    if (!dates.length) return `${h.xp} XP · ready now`;
+    const last = dates.slice().sort().pop();
+    const elapsed = daysBetween(last, today);
+    const remaining = Math.max(0, every - elapsed);
+    return remaining === 0 ? `${h.xp} XP · ready now` : `${h.xp} XP · ready in ${remaining}d`;
+  }
+  if (h.cadence === "once") {
+    return dates.length ? `${h.xp} XP · completed` : `${h.xp} XP · one-time milestone`;
+  }
+  return `${h.xp} XP`;
 }
 
-function currentBoss() {
-  return BOSSES[state.hero.bossIndex] || null;
+function cadenceBadge(h) {
+  if (h.cadence === "weekly") return `<span class="habit-badge weekly">weekly</span>`;
+  if (h.cadence === "interval") return `<span class="habit-badge interval">every ${h.everyDays}d</span>`;
+  if (h.cadence === "once") return `<span class="habit-badge once">milestone</span>`;
+  return "";
 }
 
 // ============ ACTIONS ============
 
-function completeHabit(habitId) {
+function completeHabit(habitId, evt) {
+  const h = state.habits.find(x => x.id === habitId);
+  if (!h) return;
+  if (isHabitDone(h)) return;
+
+  // For interval habits, prevent completing again until ready
+  if (h.cadence === "interval") {
+    const dates = state.completions[h.id] || [];
+    if (dates.length) {
+      const last = dates.slice().sort().pop();
+      if (daysBetween(last, todayStr()) < (h.everyDays || 3)) return;
+    }
+  }
+
+  // record completion
   const today = todayStr();
-  if (state.completedToday[today]?.includes(habitId)) return;
+  if (!state.completions[h.id]) state.completions[h.id] = [];
+  if (!state.completions[h.id].includes(today)) state.completions[h.id].push(today);
 
-  const habit = state.habits.find(h => h.id === habitId);
-  if (!habit) return;
-
-  if (!state.completedToday[today]) state.completedToday[today] = [];
-  state.completedToday[today].push(habitId);
-
-  // Streak logic
+  // streak update (any habit counts as active day)
   const last = state.hero.lastActiveDate;
   if (last !== today) {
-    const yesterday = new Date(Date.now() - 86400000).toISOString().slice(0, 10);
-    if (last === yesterday) state.hero.streak += 1;
+    const yest = new Date(Date.now() - 86400000).toISOString().slice(0, 10);
+    if (last === yest) state.hero.streak += 1;
     else state.hero.streak = 1;
     state.hero.lastActiveDate = today;
   }
 
-  grantXp(habit.xp, `Completed: ${habit.name}`);
-  damageBoss(habit.xp);
+  // compute XP (doubleNext logic)
+  let xp = h.xp;
+  let doubled = false;
+  if (state.hero.doubleNext) {
+    xp = Math.round(xp * 2);
+    state.hero.doubleNext = false;
+    doubled = true;
+  }
+
+  // visual feedback: flash row
+  if (evt && evt.currentTarget) {
+    const row = evt.currentTarget.closest(".habit-row");
+    if (row) {
+      row.classList.add("flash");
+      setTimeout(() => row.classList.remove("flash"), 650);
+    }
+  }
+
+  // spawn floating +XP at click position or top center
+  if (evt) spawnXpPop(`+${xp} XP`, evt.clientX || window.innerWidth / 2, evt.clientY || 120);
+
+  grantXp(xp, `Completed: ${h.name}${doubled ? " (double!)" : ""}`, true);
+  damageBoss(xp);
+  maybeDropLoot();
   saveState();
   render();
 }
 
-function grantXp(amount, reason) {
+function spawnXpPop(text, x, y) {
+  const el = document.createElement("div");
+  el.className = "xp-pop";
+  el.textContent = text;
+  el.style.left = (x - 20) + "px";
+  el.style.top = (y - 20) + "px";
+  document.body.appendChild(el);
+  setTimeout(() => el.remove(), 950);
+}
+
+function spawnDmgPop(amount) {
+  const bossCard = document.querySelector(".boss-card");
+  if (!bossCard) return;
+  bossCard.classList.add("shake");
+  const pop = document.createElement("div");
+  pop.className = "dmg-pop";
+  pop.textContent = `-${amount}`;
+  bossCard.appendChild(pop);
+  setTimeout(() => pop.remove(), 1150);
+  setTimeout(() => bossCard.classList.remove("shake"), 400);
+}
+
+function grantXp(amount, reason, skipRender) {
   state.hero.xp += amount;
   state.hero.totalXp += amount;
   state.logs.unshift({ date: new Date().toISOString(), reason, xp: amount });
 
   let leveledUp = false;
+  let levelsGained = 0;
   while (state.hero.xp >= xpForNextLevel(state.hero.level)) {
     state.hero.xp -= xpForNextLevel(state.hero.level);
     state.hero.level += 1;
+    levelsGained++;
     leveledUp = true;
   }
-  if (leveledUp) showLevelUp();
-  if (state.logs.length > 100) state.logs = state.logs.slice(0, 100);
+  if (state.logs.length > 120) state.logs = state.logs.slice(0, 120);
+  if (leveledUp) showLevelUp(levelsGained);
 }
 
 function damageBoss(amount) {
   const boss = currentBoss();
   if (!boss) return;
+  spawnDmgPop(amount);
   state.hero.bossHp = Math.max(0, state.hero.bossHp - amount);
   if (state.hero.bossHp === 0) {
     state.defeatedBosses.push(boss.id);
@@ -162,6 +314,34 @@ function damageBoss(amount) {
   }
 }
 
+function maybeDropLoot() {
+  // ~18% chance
+  if (Math.random() < 0.18) {
+    const drop = LOOT_TABLE[Math.floor(Math.random() * LOOT_TABLE.length)];
+    state.inventory.push(drop.id);
+    toast(`🎁 Loot drop: ${drop.icon} ${drop.name} — ${drop.desc}`, "success");
+  }
+}
+
+function useLoot(index) {
+  const id = state.inventory[index];
+  const item = LOOT_TABLE.find(x => x.id === id);
+  if (!item) return;
+  if (item.effect === "xp25") {
+    grantXp(25, `Used ${item.name}`);
+    toast(`Used ${item.icon} ${item.name}: +25 XP`);
+  } else if (item.effect === "xp15") {
+    grantXp(15, `Used ${item.name}`);
+    toast(`Used ${item.icon} ${item.name}: +15 XP`);
+  } else if (item.effect === "doubleNext") {
+    state.hero.doubleNext = true;
+    toast(`✨ Muse Spark active: next habit gives double XP!`);
+  }
+  state.inventory.splice(index, 1);
+  saveState();
+  render();
+}
+
 function equipGear(gearId) {
   const g = GEAR.find(x => x.id === gearId);
   if (!g || state.hero.level < g.reqLevel) return;
@@ -170,22 +350,20 @@ function equipGear(gearId) {
   render();
 }
 
-function unequipSlot(slot) {
-  delete state.hero.equipped[slot];
-  saveState();
-  render();
-}
-
-function addHabit(name, icon, xp) {
+function addHabit(name, icon, xp, cadence, extra) {
   if (!name.trim()) return;
   const id = "h" + Date.now();
-  state.habits.push({ id, name: name.trim(), icon: icon || "✍️", xp: Number(xp) || 25, type: "daily" });
+  const h = { id, name: name.trim(), icon: icon || "✍️", xp: Number(xp) || 25, cadence };
+  if (cadence === "weekly") h.perWeek = Number(extra) || 3;
+  if (cadence === "interval") h.everyDays = Number(extra) || 3;
+  state.habits.push(h);
   saveState();
   render();
 }
 
 function removeHabit(habitId) {
   state.habits = state.habits.filter(h => h.id !== habitId);
+  delete state.completions[habitId];
   saveState();
   render();
 }
@@ -195,6 +373,79 @@ function resetProgress() {
   state = defaultState();
   saveState();
   render();
+}
+
+// ============ WRITING SPRINT ============
+
+let sprintInterval = null;
+let sprintSeconds = 15 * 60;
+
+function openSprint() {
+  if (document.querySelector(".sprint-modal")) return;
+  sprintSeconds = 15 * 60;
+  const modal = document.createElement("div");
+  modal.className = "sprint-modal";
+  modal.innerHTML = `
+    <div class="sprint-box">
+      <h2 style="color:var(--accent)">✍️ Writing Sprint</h2>
+      <div class="sprint-time" id="sprint-time">15:00</div>
+      <div class="small" id="sprint-status">Focus. Write. Don't stop.</div>
+      <div style="margin-top:1rem;display:flex;gap:0.5rem;justify-content:center">
+        <button class="btn sprint" id="sprint-start">Start</button>
+        <button class="btn secondary" id="sprint-cancel">Cancel</button>
+      </div>
+    </div>
+  `;
+  document.body.appendChild(modal);
+  document.getElementById("sprint-cancel").onclick = () => {
+    clearInterval(sprintInterval);
+    sprintInterval = null;
+    modal.remove();
+  };
+  document.getElementById("sprint-start").onclick = () => {
+    if (sprintInterval) return;
+    document.getElementById("sprint-start").textContent = "Writing…";
+    document.getElementById("sprint-start").disabled = true;
+    document.getElementById("sprint-status").textContent = "The muse is with you...";
+    sprintInterval = setInterval(() => {
+      sprintSeconds--;
+      updateSprintDisplay();
+      if (sprintSeconds <= 0) {
+        clearInterval(sprintInterval);
+        sprintInterval = null;
+        finishSprint(modal);
+      }
+    }, 1000);
+  };
+  // allow completing early to skip waiting? no, better to reward full sprint.
+}
+
+function updateSprintDisplay() {
+  const el = document.getElementById("sprint-time");
+  if (!el) return;
+  const m = Math.floor(sprintSeconds / 60);
+  const s = sprintSeconds % 60;
+  el.textContent = `${m}:${s.toString().padStart(2, "0")}`;
+}
+
+function finishSprint(modal) {
+  const xp = 80;
+  modal.innerHTML = `
+    <div class="sprint-box">
+      <h2 style="color:var(--accent)">🌅 Sprint Complete!</h2>
+      <p style="margin:0.75rem 0;color:var(--text)">You wrote for 15 focused minutes.</p>
+      <p style="color:var(--xp);font-size:1.5rem;font-weight:bold">+${xp} XP</p>
+      <button class="btn" style="margin-top:1rem" id="sprint-claim">Claim Reward</button>
+    </div>
+  `;
+  document.getElementById("sprint-claim").onclick = () => {
+    modal.remove();
+    grantXp(xp, "Writing Sprint (15 min)");
+    damageBoss(xp);
+    maybeDropLoot();
+    saveState();
+    render();
+  };
 }
 
 // ============ TOASTS & MODALS ============
@@ -213,13 +464,13 @@ function toast(msg, type = "info") {
   setTimeout(() => el.remove(), 3500);
 }
 
-function showLevelUp() {
+function showLevelUp(levelsGained = 1) {
   const overlay = document.createElement("div");
   overlay.className = "levelup-overlay";
   overlay.innerHTML = `
     <div class="levelup-box">
       <h2>⬆ LEVEL UP!</h2>
-      <p>You reached Level ${state.hero.level}</p>
+      <p>You reached Level ${state.hero.level}${levelsGained > 1 ? ` (+${levelsGained})` : ""}</p>
       <p style="color:var(--accent);font-size:1.2rem;margin-top:1rem">${getRank(state.hero.level)}</p>
       <button class="btn" style="margin-top:1.5rem" onclick="this.closest('.levelup-overlay').remove()">Continue</button>
     </div>
@@ -231,8 +482,6 @@ function showLevelUp() {
 
 function render() {
   const app = document.getElementById("app");
-  const today = todayStr();
-  const doneToday = state.completedToday[today] || [];
   const boss = currentBoss();
   const xpNeeded = xpForNextLevel(state.hero.level);
   const xpPct = Math.min(100, (state.hero.xp / xpNeeded) * 100);
@@ -251,7 +500,7 @@ function render() {
           <div class="hero-info">
             <h3>${state.hero.name}</h3>
             <div class="class">${getRank(state.hero.level)}</div>
-            <div class="small" style="margin-top:0.25rem">🔥 Streak: ${state.hero.streak} day${state.hero.streak !== 1 ? 's' : ''}</div>
+            <div class="small" style="margin-top:0.25rem">🔥 Streak: ${state.hero.streak} day${state.hero.streak !== 1 ? 's' : ''} ${state.hero.doubleNext ? ' · ✨ Double XP armed' : ''}</div>
           </div>
           <div class="level-badge">
             <div class="lv">${state.hero.level}</div>
@@ -266,32 +515,51 @@ function render() {
           <div class="stat"><div class="val">${state.hero.totalXp}</div><div class="lbl">Total XP</div></div>
           <div class="stat"><div class="val">${state.defeatedBosses.length}</div><div class="lbl">Bosses Slain</div></div>
           <div class="stat"><div class="val">${state.habits.length}</div><div class="lbl">Active Habits</div></div>
-          <div class="stat"><div class="val">${Object.keys(state.completedToday).length}</div><div class="lbl">Days Active</div></div>
+          <div class="stat"><div class="val">${state.hero.streak}</div><div class="lbl">Streak</div></div>
         </div>
+        ${state.inventory.length ? `
+          <div class="section-title">🎒 Inventory</div>
+          <div class="inventory-strip">
+            ${state.inventory.map((id, i) => {
+              const item = LOOT_TABLE.find(x => x.id === id);
+              return `<div class="inv-item" onclick="useLoot(${i})" title="${item.desc}">${item.icon} ${item.name}</div>`;
+            }).join("")}
+          </div>
+        ` : ""}
       </div>
 
       <!-- HABITS -->
       <div class="panel">
-        <h2>📜 Daily Quests</h2>
+        <div class="flex-between" style="margin-bottom:1rem">
+          <h2 style="margin:0;border:none;padding:0">📜 Quests</h2>
+          <button class="btn sprint" onclick="openSprint()">⏱ Sprint</button>
+        </div>
         ${state.habits.length === 0 ? '<div class="empty">No habits yet. Add one below!</div>' : ''}
         ${state.habits.map(h => {
-          const done = doneToday.includes(h.id);
+          const done = isHabitDone(h);
           return `
             <div class="habit-row ${done ? 'done' : ''}">
               <div class="habit-icon">${h.icon}</div>
               <div class="habit-info">
-                <div class="habit-name">${h.name}</div>
-                <div class="habit-meta">+${h.xp} XP</div>
+                <div class="habit-name">${h.name}${cadenceBadge(h)}</div>
+                <div class="habit-meta">${habitMeta(h)}</div>
               </div>
-              <button class="check-btn" onclick="completeHabit('${h.id}')" title="Complete">${done ? '✓' : '+'}</button>
+              <button class="check-btn" onclick="completeHabit('${h.id}', event)" title="Complete">${done ? '✓' : '+'}</button>
               <button class="btn secondary" style="padding:0.25rem 0.5rem;font-size:0.7rem" onclick="removeHabit('${h.id}')" title="Remove">✕</button>
             </div>
           `;
         }).join("")}
-        <form class="add-form" onsubmit="event.preventDefault(); addHabit(this.name.value, this.icon.value, this.xp.value); this.reset();">
-          <input name="icon" placeholder="Icon" value="✍️" style="max-width:60px" />
-          <input name="name" placeholder="New habit..." required />
-          <input name="xp" type="number" placeholder="XP" value="25" style="max-width:70px" />
+        <form class="add-form" onsubmit="event.preventDefault(); addHabit(this.name.value, this.icon.value, this.xp.value, this.cadence.value, this.extra.value); this.reset();">
+          <input name="icon" placeholder="Icon" value="✍️" style="max-width:55px" />
+          <input name="name" placeholder="New quest..." required />
+          <input name="xp" type="number" placeholder="XP" value="25" style="max-width:65px" />
+          <select name="cadence" onchange="this.form.extra.style.display = (this.value==='weekly'||this.value==='interval') ? 'inline-block' : 'none'">
+            <option value="daily">Daily</option>
+            <option value="weekly">Weekly</option>
+            <option value="interval">Interval</option>
+            <option value="once">One-time</option>
+          </select>
+          <input name="extra" type="number" placeholder="X" value="3" style="max-width:55px;display:none" title="Times/week or every X days" />
           <button class="btn" type="submit">Add</button>
         </form>
       </div>
@@ -363,7 +631,7 @@ function render() {
         <div style="display:flex;flex-direction:column;gap:0.75rem">
           <div>
             <label class="small">Hero Name</label>
-            <input type="text" value="${state.hero.name}" style="width:100%;padding:0.5rem;border-radius:6px;border:1px solid var(--border);background:var(--panel-2);color:var(--text);font-family:inherit" 
+            <input type="text" value="${state.hero.name}" style="width:100%;padding:0.5rem;border-radius:6px;border:1px solid var(--border);background:var(--panel-2);color:var(--text);font-family:inherit"
               onchange="state.hero.name=this.value;saveState();render()" />
           </div>
           <button class="btn danger" onclick="resetProgress()">Reset All Progress</button>
@@ -378,12 +646,14 @@ function rarityColor(r) {
   return { Common: "#9a92b0", Uncommon: "#4caf7d", Rare: "#5aa9e6", Legendary: "#c9a227" }[r] || "#9a92b0";
 }
 
-// Expose functions for inline handlers
+// Expose
 window.completeHabit = completeHabit;
 window.addHabit = addHabit;
 window.removeHabit = removeHabit;
 window.equipGear = equipGear;
 window.resetProgress = resetProgress;
+window.useLoot = useLoot;
+window.openSprint = openSprint;
 window.saveState = saveState;
 window.render = render;
 window.state = state;
